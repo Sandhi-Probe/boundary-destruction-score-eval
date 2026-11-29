@@ -53,10 +53,8 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Literal
 
-from indic_transliteration import sanscript
-from indic_transliteration.sanscript import transliterate
-
 from sandhi_probe.data.schema import Junction, Pair, RuleClass, RuleId
+from sandhi_probe.encoding import to_canonical
 from sandhi_probe.paths import PROCESSED_DIR, RAW_DIR, REPO_ROOT
 
 SALT = "sandhi-probe/extract/v1"  # change this and every split reshuffles
@@ -168,11 +166,6 @@ class Stats:
     duplicate_ids: int = 0
 
 
-def to_slp1(text: str) -> str:
-    """IAST -> SLP1. The ṁ->ṃ pre-map covers the one gap #20 documents."""
-    return transliterate(text.replace("\u1e41", "\u1e43"), sanscript.IAST, sanscript.SLP1)
-
-
 def common_prefix_len(a: str, b: str) -> int:
     n = min(len(a), len(b))
     for i in range(n):
@@ -234,7 +227,7 @@ def parse_conllu(path: Path) -> tuple[list[Sent], Stats]:
                     continue  # inside a fusion: its form shows up via the fusion
                 fusion = starts.get(tok.no)
                 pieces.append(fusion.form if fusion is not None else tok.form)
-            if " ".join(pieces) != to_slp1(text):
+            if " ".join(pieces) != to_canonical(text, "iast"):
                 stats.text_mismatches += 1
             sents.append(Sent(text, sent_id, verse, toks, fusions))
         text, sent_id, verse, toks, fusions, bad_chars = None, None, None, [], [], []
@@ -263,12 +256,14 @@ def parse_conllu(path: Path) -> tuple[list[Sent], Stats]:
         misc = parse_misc(misc_raw) if misc_raw != "_" else {}
         if "-" in token_no:  # multi-word token: the fused form, parts follow
             start, end = (int(x) for x in token_no.split("-"))
-            fused_form = to_slp1(form_raw) if form_raw != "_" else ""
+            fused_form = to_canonical(form_raw, "iast") if form_raw != "_" else ""
             fusions.append(Fusion(fused_form, list(range(start, end + 1))))
             continue
-        form = to_slp1(form_raw) if form_raw not in ("_", "") else ""
+        form = to_canonical(form_raw, "iast") if form_raw not in ("_", "") else ""
         unsandhied = (
-            to_slp1(misc["Unsandhied"]) if misc.get("Unsandhied") not in (None, "_") else ""
+            to_canonical(misc["Unsandhied"], "iast")
+            if misc.get("Unsandhied") not in (None, "_")
+            else ""
         )
         occ_id = int(misc["OccId"]) if "OccId" in misc else None
         for out in (form, unsandhied):

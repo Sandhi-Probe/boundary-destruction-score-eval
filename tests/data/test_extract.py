@@ -25,6 +25,7 @@ from sandhi_probe.data.extract import (
     junction_for_pair,
     junction_from_parts,
     load_all,
+    parse_conllu,
 )
 from sandhi_probe.data.schema import Pair, RuleClass, RuleId
 
@@ -55,6 +56,33 @@ def test_fixture_rows_validate(fixture_rows: list[Pair]) -> None:
     assert len({row.id for row in fixture_rows}) == 25
     assert all(row.encoding == "slp1" for row in fixture_rows)
     assert all(row.alt_splits == [] for row in fixture_rows)  # DCS gives one analysis per token
+
+
+def test_parse_conllu_converts_all_iast_fields(tmp_path: Path) -> None:
+    conllu = tmp_path / "sample.conllu"
+    conllu.write_text(
+        "\n".join(
+            [
+                "# sent_id = 1",
+                "# sent_counter = 1",
+                "# text = yajñātmā",
+                "1-2\tyajñātmā\t_\t_\t_\t_\t_\t_\t_\t_",
+                "1\tyajña\t_\t_\t_\t_\t0\t_\t_\tUnsandhied=yajña|UnsandhiedReconstructed=True|OccId=1",
+                "2\tātmā\t_\t_\t_\t_\t1\t_\t_\tUnsandhied=ātmā|UnsandhiedReconstructed=True|OccId=2",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    sents, stats = parse_conllu(conllu)
+
+    assert sents[0].toks[0].form == "yajYa"
+    assert sents[0].toks[0].unsandhied == "yajYa"
+    assert sents[0].toks[1].form == "AtmA"
+    assert sents[0].toks[1].unsandhied == "AtmA"
+    assert sents[0].fusions[0].form == "yajYAtmA"
+    assert stats.text_mismatches == 0
 
 
 def rebuild(row: Pair) -> str:
