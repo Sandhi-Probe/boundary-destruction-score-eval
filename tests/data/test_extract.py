@@ -18,11 +18,10 @@ from sandhi_probe.data.extract import (
     RELATIVE_RAW,
     Tok,
     classify_rule,
-    extract_rows,
     has_midword_change,
     junction_for_pair,
     junction_from_parts,
-    parse_conllu,
+    load_all,
 )
 from sandhi_probe.data.schema import Pair, RuleClass, RuleId
 
@@ -193,16 +192,17 @@ def test_refuses_adjacent_changes() -> None:
 
 
 @pytest.mark.skipif(
-    not FULL_RUN.is_file(), reason="raw DCS dump not on disk (data/ is not committed)"
+    not FULL_RUN.is_file(), reason="raw DCS dumps not on disk (data/ is not committed)"
 )
 def test_full_run_matches_fixture(tmp_path: Path) -> None:
-    """The committed fixture is the first 25 rows of a rerun, byte for byte."""
+    """The committed fixture is the first 25 rows of the 500-row rerun, byte for byte."""
 
     def run(out: Path) -> str:
-        sents, stats = parse_conllu(FULL_RUN)
-        rows = extract_rows(sents, stats)
+        rows, _ = load_all()
         out.write_text(
-            "".join(json.dumps(row.model_dump(), ensure_ascii=False) + "\n" for row in rows),
+            "".join(
+                json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n" for row in rows
+            ),
             encoding="utf-8",
         )
         return out.read_text(encoding="utf-8")
@@ -211,6 +211,15 @@ def test_full_run_matches_fixture(tmp_path: Path) -> None:
     second = run(tmp_path / "second.jsonl")
     assert first == second, "extraction is not deterministic"
     first_lines = first.splitlines()
-    assert len(first_lines) == 278
+    assert len(first_lines) == 500
     fixture_lines = FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
     assert first_lines[: len(fixture_lines)] == fixture_lines
+
+
+@pytest.mark.skipif(
+    not FULL_RUN.is_file(), reason="raw DCS dumps not on disk (data/ is not committed)"
+)
+def test_fixture_rows_are_in_full_run(fixture_rows: list[Pair]) -> None:
+    """The 25 hand-checked rows stay in v0.1: only chapter 2 is sampled."""
+    full_ids = {row.id for row in load_all()[0]}
+    assert all(row.id in full_ids for row in fixture_rows)

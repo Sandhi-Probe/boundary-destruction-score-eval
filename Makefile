@@ -17,7 +17,7 @@ data: ## Download raw corpora and verify checksums (OFFLINE=1: verify only)
 	@# --no-sync: checking files only needs pyyaml + pydantic, so a pull that changes the
 	@# dependencies or .python-version can't make this need the network or rebuild .venv
 	uv run --no-sync python -m sandhi_probe.data.manifest $(if $(filter 1 yes true,$(OFFLINE)),--offline)
-	@# issue #23: turn the Kumārasaṃbhava chapter 1 dump into minimal-pair rows
+	@# issue #23: turn the Kumārasaṃbhava dumps into 500 minimal-pair rows (jsonl + parquet)
 	uv run --no-sync python -m sandhi_probe.data.extract
 
 check: ## Lint, format check and tests (run before every PR)

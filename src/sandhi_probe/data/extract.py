@@ -1,12 +1,12 @@
-"""Issue #23 test run: extract minimal-pair rows from one DCS CoNLL-U file.
+"""Issue #23: extract 500 minimal-pair rows from DCS CoNLL-U files.
 
-Reads the DCS Kumārasaṃbhava chapter-1 dump (``data/raw/dcs/conllu/kumarasambhava-01.conllu``,
-checksummed in ``data/manifest.yaml``) and writes Pair rows (docs/data-format.md)
-as JSONL into ``data/processed/``. Wired into ``make data``.
+Reads the Kumārasaṃbhava chapter-1 and chapter-2 dumps listed in
+``data/manifest.yaml`` and writes Pair rows (docs/data-format.md) as JSONL and
+Parquet into ``data/processed/``. Wired into ``make data``.
 
-Deterministic: no RNG anywhere. The only seed is SALT, a fixed string hashed with
-the sentence id to pick train/dev/test, so re-running produces byte-identical
-output and a sentence never changes split.
+Deterministic: no RNG anywhere. SALT is hashed with the sentence id for the
+train/dev/test split and with the row id to pick the 500th row cutoff, so a
+re-run produces byte-identical files and a sentence never changes split.
 
 Rows come from two places in the CoNLL-U file:
 
@@ -38,8 +38,8 @@ Known limits, each counted and reported at the end, never silently dropped
   printed ``uttarasyAm``) are skipped: no junction can rebuild them;
 - rules outside the schema's table get ``rule_ids=[]`` and are counted as
   unmapped, so the rules table can grow (#22, #47);
-- frequency is counted within this file only; corpus-wide counts need the full
-  DCS download (#21).
+- frequency is counted over both input files, not just the file a row came from;
+  coverage of the whole DCS corpus still needs #21's full download.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ import argparse
 import hashlib
 import json
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Literal
@@ -60,9 +60,18 @@ from sandhi_probe.data.schema import Junction, Pair, RuleClass, RuleId
 from sandhi_probe.paths import PROCESSED_DIR, RAW_DIR, REPO_ROOT
 
 SALT = "sandhi-probe/extract/v1"  # change this and every split reshuffles
+SELECT_SALT = f"{SALT}/select/v1"  # change this and the 500-row cutoff reshuffles
 DCS_COMMIT = "8aeed5a"  # short sha of the pinned DCS dump (data/manifest.yaml)
-RELATIVE_RAW = Path("dcs/conllu/kumarasambhava-01.conllu")
-DEFAULT_OUT = PROCESSED_DIR / "dcs-kumarasambhava-01-testrun.jsonl"
+RAW_FILES = (
+    Path("dcs/conllu/kumarasambhava-01.conllu"),
+    Path("dcs/conllu/kumarasambhava-02.conllu"),
+)
+RELATIVE_RAW = RAW_FILES[0]  # kept for the fixture test; the full run uses RAW_FILES
+ANCHOR_FILE = RAW_FILES[0].stem  # all 278 hand-checked test-run rows stay in v0.1
+TARGET_ROWS = 500  # issue #23 / #5
+DEFAULT_OUT = PROCESSED_DIR / "v0.1.jsonl"
+PARQUET_OUT = PROCESSED_DIR / "v0.1.parquet"
+CHECKSUM_OUT = PROCESSED_DIR.parent / "v0.1.sha256"  # data/, not ignored like processed/
 FIXTURE_PATH = REPO_ROOT / "tests" / "data" / "fixtures" / "kumarasambhava-01-sample.jsonl"
 FIXTURE_ROWS = 25
 
@@ -122,6 +131,7 @@ class PendingRow:
     sent_id: int
     tok_ref: str
     parts: list[str]
+    source_key: str  # raw file stem, so ids and source refs stay unique across files
 
 
 @dataclass
@@ -434,6 +444,9 @@ def junction_from_parts(parts: list[str], fused: str) -> list[Junction] | None:
                 type="compound",
             )
         )
+    for prev, curr in zip(junctions, junctions[1:], strict=False):
+        if prev.span[1] > curr.span[0]:
+            return None  # two junctions claim the same surface: neither rebuilds
     return junctions
 
 
@@ -534,14 +547,37 @@ def assign_split(sentence_id: str) -> Literal["train", "dev", "test"]:
     return "test"
 
 
-def extract_rows(sents: list[Sent], stats: Stats) -> list[Pair]:
+def count_forms(sents: list[Sent]) -> tuple[Counter[str], Counter[tuple[str, str]]]:
+    """Exact-form counts used for `frequency`, shared by every input file."""
+    forms: Counter[str] = Counter()
+    pair_forms: Counter[tuple[str, str]] = Counter()
+    for sent in sents:
+        for tok in sent.toks:
+            if tok.form:
+                forms[tok.form] += 1
+        for a, b in zip(sent.toks, sent.toks[1:], strict=False):
+            if a.form and b.form:
+                pair_forms[(a.form, b.form)] += 1
+        for fusion in sent.fusions:
+            if fusion.form:
+                forms[fusion.form] += 1
+    return forms, pair_forms
+
+
+def extract_rows(
+    sents: list[Sent],
+    stats: Stats,
+    *,
+    source_key: str = ANCHOR_FILE,
+    counts: tuple[Counter[str], Counter[tuple[str, str]]] | None = None,
+) -> list[Pair]:
     """Turn every fusion and every boundary-touching adjacent pair into a Pair row."""
     pending: list[PendingRow] = []
     for sent in sents:
         by_no = {tok.no: tok for tok in sent.toks}
         in_fusion = {no for fusion in sent.fusions for no in fusion.part_nos}
         fusion_of = {no: fusion for fusion in sent.fusions for no in fusion.part_nos}
-        sentence_id = f"dcs-{DCS_COMMIT}/chapter-7305/verse-{sent.verse}"
+        sentence_id = f"dcs-{DCS_COMMIT}/{source_key}/verse-{sent.verse}"
 
         for fusion in sent.fusions:
             parts = [by_no[no] for no in fusion.part_nos if no in by_no]
@@ -570,6 +606,7 @@ def extract_rows(sents: list[Sent], stats: Stats) -> list[Pair]:
                     sent_id=sent.sent_id,
                     tok_ref=f"tok-{fusion.part_nos[0]}-{fusion.part_nos[-1]}",
                     parts=[p.unsandhied for p in parts],
+                    source_key=source_key,
                 )
             )
 
@@ -609,20 +646,11 @@ def extract_rows(sents: list[Sent], stats: Stats) -> list[Pair]:
                     sent_id=sent.sent_id,
                     tok_ref=f"tok-{a.no}",
                     parts=[a.unsandhied, b.unsandhied],
+                    source_key=source_key,
                 )
             )
 
-    forms = Counter()
-    pair_forms = Counter()
-    for sent in sents:
-        for tok in sent.toks:
-            if tok.form:
-                forms[tok.form] += 1
-        for a, b in zip(sent.toks, sent.toks[1:], strict=False):
-            if a.form and b.form:
-                pair_forms[(a.form, b.form)] += 1
-        for fusion in sent.fusions:
-            forms[fusion.form] += 1
+    forms, pair_forms = counts if counts is not None else count_forms(sents)
 
     rows: list[Pair] = []
     seen: set[str] = set()
@@ -641,7 +669,9 @@ def extract_rows(sents: list[Sent], stats: Stats) -> list[Pair]:
                 split_parts=entry.parts,
                 junctions=entry.junctions,
                 source_corpus="DCS",
-                source_ref=f"dcs-{DCS_COMMIT}/chapter-7305/sent-{entry.sent_id}/{entry.tok_ref}",
+                source_ref=(
+                    f"dcs-{DCS_COMMIT}/{entry.source_key}/sent-{entry.sent_id}/{entry.tok_ref}"
+                ),
                 sentence_id=entry.sentence_id,
                 split_provenance=entry.provenance,
                 frequency=frequency,
@@ -660,6 +690,19 @@ def extract_rows(sents: list[Sent], stats: Stats) -> list[Pair]:
     return rows
 
 
+def rebuild(row: Pair) -> str:
+    """Apply the junctions to the parts, the way #24's check 7 does."""
+    out = ""
+    for i, part in enumerate(row.split_parts):
+        if i > 0:
+            part = part.removeprefix(row.junctions[i - 1].underlying_right)
+        if i < len(row.junctions):
+            junction = row.junctions[i]
+            part = part.removesuffix(junction.underlying_left) + junction.surface
+        out += part
+    return out
+
+
 def check_row(row: Pair) -> None:
     """The invariants #24 will check, applied to every row as it is built."""
     assert len(row.junctions) == len(row.split_parts) - 1, row.id
@@ -671,32 +714,168 @@ def check_row(row: Pair) -> None:
             assert junction.rule_class == RuleClass.NONE, row.id
         else:
             assert junction.rule_class != RuleClass.NONE, row.id
+    assert rebuild(row).replace(" ", "") == row.fused.replace(" ", ""), row.id
     assert row.is_control == all(j.boundary_level == "intact" for j in row.junctions), row.id
+
+
+def merge_stats(parts: list[Stats]) -> Stats:
+    """Add per-file counters so the run reports one set of totals."""
+    total = Stats()
+    for part in parts:
+        for spec in fields(part):
+            value = getattr(part, spec.name)
+            current = getattr(total, spec.name)
+            if isinstance(current, Counter):
+                current.update(value)
+            elif isinstance(current, list):
+                current.extend(value)
+            else:
+                setattr(total, spec.name, current + value)
+    return total
+
+
+def selection_key(row: Pair) -> str:
+    return hashlib.sha256(f"{SELECT_SALT}/{row.id}".encode()).hexdigest()
+
+
+def select_rows(rows: list[Pair], limit: int = TARGET_ROWS) -> list[Pair]:
+    """Keep every row from the anchor file, then fill up to `limit` by hash.
+
+    No RNG: the hash is stable, so a re-run keeps the same rows in the same
+    source order. Keeping the whole anchor file leaves the 25 hand-checked
+    fixture rows in v0.1; only rows from later files are left out.
+    """
+    if len(rows) <= limit:
+        return rows
+    anchored, rest = [], []
+    for row in rows:
+        (anchored if f"/{ANCHOR_FILE}/" in row.source_ref else rest).append(row)
+    chosen = sorted(rest, key=selection_key)[: max(0, limit - len(anchored))]
+    kept = {row.id for row in (*anchored, *chosen)}
+    return [row for row in rows if row.id in kept]
+
+
+def load_all(raw_dir: Path = RAW_DIR) -> tuple[list[Pair], Stats]:
+    """Parse and extract every manifest-listed file, then select the v0.1 rows."""
+    parsed = [(path.stem, *parse_conllu(raw_dir / path)) for path in RAW_FILES]
+    all_sents = [sent for _, sents, _ in parsed for sent in sents]
+    forms, pair_forms = count_forms(all_sents)
+    rows: list[Pair] = []
+    parts: list[Stats] = []
+    for source_key, sents, stats in parsed:
+        rows.extend(extract_rows(sents, stats, source_key=source_key, counts=(forms, pair_forms)))
+        parts.append(stats)
+    rows = select_rows(rows)
+    stats = merge_stats(parts)
+    # the per-file totals describe all 507 candidates; report the shipped 500
+    stats.rows = len(rows)
+    stats.controls = sum(1 for row in rows if row.is_control)
+    stats.boundary_counts = Counter(j.boundary_level.value for row in rows for j in row.junctions)
+    stats.rule_class_counts = Counter(j.rule_class.value for row in rows for j in row.junctions)
+    stats.unmapped_rules = sum(
+        1
+        for row in rows
+        for j in row.junctions
+        if j.rule_class != RuleClass.NONE and not j.rule_ids
+    )
+    return rows, stats
+
+
+def write_parquet(rows: list[Pair], path: Path) -> None:
+    """Write the same rows as a typed Parquet table (the v0.1 release format)."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    junction = pa.struct(
+        [
+            pa.field("span", pa.list_(pa.int64())),
+            pa.field("cut", pa.int64()),
+            pa.field("underlying_left", pa.string()),
+            pa.field("underlying_right", pa.string()),
+            pa.field("surface", pa.string()),
+            pa.field("rule_class", pa.string()),
+            pa.field("rule_ids", pa.list_(pa.string())),
+            pa.field("type", pa.string()),
+            pa.field("boundary_level", pa.string()),
+        ]
+    )
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("fused", pa.string()),
+            pa.field("split_parts", pa.list_(pa.string())),
+            pa.field("alt_splits", pa.list_(pa.list_(pa.string()))),
+            pa.field("junctions", pa.list_(junction)),
+            pa.field("encoding", pa.string()),
+            pa.field("source_corpus", pa.string()),
+            pa.field("source_ref", pa.string()),
+            pa.field("sentence_id", pa.string()),
+            pa.field("split_provenance", pa.string()),
+            pa.field("frequency", pa.int64()),
+            pa.field("frequency_bucket", pa.string()),
+            pa.field("is_control", pa.bool_()),
+            pa.field("split_assignment", pa.string()),
+        ]
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pylist([row.model_dump(mode="json") for row in rows], schema=schema)
+    pq.write_table(table, path)
+
+
+def check_checksum(paths: list[Path], checksum_path: Path) -> str:
+    """Write the committed checksum once, then fail if a rebuild changes it."""
+    digest = hashlib.sha256(
+        "".join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths).encode()
+    ).hexdigest()
+    if checksum_path.is_file():
+        expected = checksum_path.read_text(encoding="utf-8").strip()
+        if expected != digest:
+            raise SystemExit(f"extract: {checksum_path} says {expected}, rebuilt {digest}")
+    else:
+        checksum_path.write_text(digest + "\n", encoding="utf-8")
+    return digest
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("--raw", type=Path, default=RAW_DIR / RELATIVE_RAW)
+    parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
+    parser.add_argument("--raw", type=Path, default=None, help="one file only, no 500-row cutoff")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    parser.add_argument("--parquet-out", type=Path, default=PARQUET_OUT)
+    parser.add_argument("--checksum-out", type=Path, default=CHECKSUM_OUT)
     parser.add_argument("--fixture-out", type=Path, default=None)
     parser.add_argument("--fixture-rows", type=int, default=FIXTURE_ROWS)
     args = parser.parse_args()
 
-    sents, stats = parse_conllu(args.raw)
-    rows = extract_rows(sents, stats)
+    if args.raw is not None:
+        sents, stats = parse_conllu(args.raw)
+        rows = extract_rows(sents, stats)
+    else:
+        rows, stats = load_all(args.raw_dir)
     for row in rows:
         check_row(row)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    payload = "".join(json.dumps(row.model_dump(), ensure_ascii=False) + "\n" for row in rows)
+    payload = "".join(
+        json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n" for row in rows
+    )
     args.out.write_text(payload, encoding="utf-8")
     print(f"extract: wrote {len(rows)} rows to {args.out}")
+
+    if args.out == DEFAULT_OUT:
+        write_parquet(rows, args.parquet_out)
+        digest = check_checksum([args.out, args.parquet_out], args.checksum_out)
+        print(f"extract: wrote {args.parquet_out}")
+        print(f"extract: checksum {digest} in {args.checksum_out}")
 
     if args.fixture_out is not None:
         args.fixture_out.parent.mkdir(parents=True, exist_ok=True)
         head_rows = rows[: args.fixture_rows]
         args.fixture_out.write_text(
-            "".join(json.dumps(row.model_dump(), ensure_ascii=False) + "\n" for row in head_rows),
+            "".join(
+                json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n"
+                for row in head_rows
+            ),
             encoding="utf-8",
         )
         print(f"extract: wrote first {len(head_rows)} rows to {args.fixture_out}")
