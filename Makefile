@@ -12,10 +12,11 @@ ifndef UV
 endif
 	uv sync --locked
 
-data: ## Download raw corpora and verify checksums (OFFLINE=1: verify only)
+data: ## Download raw corpora, verify checksums, rebuild v0.1 (OFFLINE=1: verify only)
 	@test -x .venv/bin/python || { echo "make data: no .venv yet. Run 'make setup' once while online."; exit 1; }
-	@# --no-sync: checking files only needs pyyaml + pydantic, so a pull that changes the
-	@# dependencies or .python-version can't make this need the network or rebuild .venv
+	@# --no-sync: manifest.py needs pyyaml + pydantic, extract.py also needs
+	@# indic-transliteration and pyarrow; all are pinned in the lockfile, so a pull that
+	@# changes dependencies or .python-version can't force a network rebuild here.
 	uv run --no-sync python -m sandhi_probe.data.manifest $(if $(filter 1 yes true,$(OFFLINE)),--offline)
 	@# issue #23: turn the Kumārasaṃbhava dumps into 500 minimal-pair rows (jsonl + parquet)
 	uv run --no-sync python -m sandhi_probe.data.extract

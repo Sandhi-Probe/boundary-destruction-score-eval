@@ -84,7 +84,16 @@ ALLOWED_CHARS = SLP1_VOWELS | SLP1_CONSONANTS | SLP1_MARKS | {" ", "'"}
 UNVOICED_STOPS = {"k": "g", "c": "j", "t": "d", "w": "q", "p": "b"}  # word-final voicing
 YAN_MAP = {"i": "y", "I": "y", "u": "v", "U": "v", "f": "r", "F": "r", "x": "l", "X": "l"}
 GUNA_MAP = {"i": "e", "I": "e", "u": "o", "U": "o"}  # a/ā + i/ī -> e, a/ā + u/ū -> o
-SAVARNA_MAP = {"a": "A", "i": "I", "u": "U", "f": "F"}  # same short vowel twice -> long
+SAVARNA_MAP = {
+    "a": "A",
+    "A": "A",
+    "i": "I",
+    "I": "I",
+    "u": "U",
+    "U": "U",
+    "f": "F",
+    "F": "F",
+}  # same vowel twice, short or long, -> long
 
 
 @dataclass
@@ -152,6 +161,7 @@ class Stats:
     skipped_ambiguous: int = 0
     skipped_internal_only: int = 0
     skipped_midword_change: int = 0
+    skipped_alternate_form: int = 0
     skipped_adjacent_fusion: int = 0
     hiatus_pairs: int = 0
     text_mismatches: int = 0
@@ -277,19 +287,26 @@ def parse_conllu(path: Path) -> tuple[list[Sent], Stats]:
 
 
 def visarga_rules(underlying_left: str, underlying_right: str, surface: str) -> list[RuleId]:
-    """#47's visarga keys, matched against the change at the join."""
+    """The schema's visarga keys, matched against the change at the join.
+
+    DCS sometimes leaves the visarga's source as final -s (`as` -> `o`) instead
+    of writing `aH`, so both spellings are accepted here.
+    """
+    visarga_source = ("aH", "AH", "as", "As")
     if surface and set(surface) <= set("sSz"):  # H -> s/ś/ṣ before a voiceless consonant
         return [RuleId.VISARGA_S]
     if (
         surface.replace(" ", "") == "o'"
-        and underlying_left.endswith(("aH", "AH"))
+        and underlying_left.endswith(visarga_source)
         and underlying_right[:1] in "aA"
     ):
-        return [RuleId.VISARGA_O_AVAGRAHA]  # aH + a -> o ' (the avagraha marks the lost a)
-    if surface == "o" and underlying_left.endswith(("aH", "AH")):
-        return [RuleId.VISARGA_O]  # aH -> o before a voiced consonant
+        return [RuleId.VISARGA_O_AVAGRAHA]  # aH/a-s + a -> o ' (the avagraha marks the lost a)
+    if surface == "o" and underlying_left.endswith(visarga_source):
+        return [RuleId.VISARGA_O]  # aH/a-s -> o before a voiced consonant
     if not surface and underlying_left.endswith("H"):  # H drops
         return [RuleId.VISARGA_DROP]
+    if surface == "r" and underlying_left.endswith("H"):  # H -> r before a voiced sound
+        return [RuleId.VISARGA_R]
     return []
 
 
@@ -299,7 +316,11 @@ def classify_rule(
     """rule_class plus any rules the schema's table knows so far."""
     if underlying_left + underlying_right == surface:
         return RuleClass.NONE, []
-    if "H" in underlying_left + underlying_right or "H" in surface:
+    if (
+        "H" in underlying_left + underlying_right
+        or "H" in surface
+        or (underlying_left.endswith(("as", "As")) and surface.replace(" ", "").startswith("o"))
+    ):
         return RuleClass.VISARGA, visarga_rules(underlying_left, underlying_right, surface)
     # Classify by the letters that actually change. A whole-part compound
     # junction's surface spans the whole part, so testing it wholesale would
@@ -335,6 +356,33 @@ def classify_rule(
         elif rule_class == RuleClass.VOWEL and left in YAN_MAP and out == YAN_MAP[left]:
             ids.append(RuleId.YAN)
     return rule_class, ids
+
+
+def clean_fusion_form(parts: list[Tok], fused: str) -> str:
+    """Drop changes at a fusion's two outer edges.
+
+    DCS writes the far-end change into the fused form but not into the
+    sub-token forms, so it has to be found by aligning the unsandhied parts
+    with the fused word. Those edges belong to the neighbouring rows, as on
+    the external path: a compound junction should only label an internal join.
+    """
+    whole = "".join(p.unsandhied for p in parts)
+    blocks = edit_blocks(whole, fused)
+    if not blocks:
+        return fused
+    if len(blocks) == 1:
+        i1, i2, j1, j2 = blocks[0]
+        if i2 == len(whole) and j2 == len(fused) and (i1 > 0 or j1 > 0):
+            return fused[:j1] + whole[i1:]
+        if i1 == 0 and j1 == 0 and (i2 < len(whole) or j2 < len(fused)):
+            return whole[:i2] + fused[j2:]
+        return fused
+    head = whole[: blocks[0][1]] if blocks[0][0] == 0 and blocks[0][2] == 0 else ""
+    start = blocks[0][3] if head else 0
+    last = blocks[-1]
+    tail = whole[last[0] :] if last[1] == len(whole) and last[3] == len(fused) else ""
+    end = last[2] if tail else len(fused)
+    return head + fused[start:end] + tail
 
 
 def junction_from_parts(parts: list[str], fused: str) -> list[Junction] | None:
@@ -590,14 +638,15 @@ def extract_rows(
             if not fusion.form:
                 stats.skipped_missing_form += 1
                 continue
-            junctions = junction_from_parts([p.unsandhied for p in parts], fusion.form)
+            fused = clean_fusion_form(parts, fusion.form)
+            junctions = junction_from_parts([p.unsandhied for p in parts], fused)
             if junctions is None:
                 stats.skipped_ambiguous += 1
                 continue
             pending.append(
                 PendingRow(
                     id=f"dcs-{parts[0].occ_id}",
-                    fused=fusion.form,
+                    fused=fused,
                     freq_key=fusion.form,
                     provenance=provenance_of(any(p.reconstructed for p in parts)),
                     sentence_id=sentence_id,
@@ -631,6 +680,10 @@ def extract_rows(
                     stats.hiatus_pairs += 1
                 continue
             junction, fused = found
+            if max(len(junction.underlying_left), len(junction.underlying_right)) > SANDHI_EDGE:
+                # e.g. mama -> me: a different form of the word, not sandhi at the join
+                stats.skipped_alternate_form += 1
+                continue
             if has_midword_change(a, b):
                 stats.skipped_midword_change += 1
                 continue
@@ -704,18 +757,30 @@ def rebuild(row: Pair) -> str:
 
 
 def check_row(row: Pair) -> None:
-    """The invariants #24 will check, applied to every row as it is built."""
-    assert len(row.junctions) == len(row.split_parts) - 1, row.id
+    """The invariants #24 will check, applied to every row as it is built.
+
+    ValueError, not assert: `python -O` must not skip these checks.
+    """
+
+    def fail(message: str) -> None:
+        raise ValueError(f"{row.id}: {message}")
+
+    if len(row.junctions) != len(row.split_parts) - 1:
+        fail(f"{len(row.junctions)} junctions for {len(row.split_parts)} parts")
     for junction in row.junctions:
         start, end = junction.span
-        assert 0 <= start <= end <= len(row.fused), row.id
-        assert row.fused[start:end] == junction.surface, row.id
-        if junction.boundary_level == "intact":
-            assert junction.rule_class == RuleClass.NONE, row.id
-        else:
-            assert junction.rule_class != RuleClass.NONE, row.id
-    assert rebuild(row).replace(" ", "") == row.fused.replace(" ", ""), row.id
-    assert row.is_control == all(j.boundary_level == "intact" for j in row.junctions), row.id
+        if not 0 <= start <= end <= len(row.fused):
+            fail(f"span {junction.span} outside fused {row.fused!r}")
+        if row.fused[start:end] != junction.surface:
+            fail(f"span {junction.span} is {row.fused[start:end]!r}, not {junction.surface!r}")
+        if junction.boundary_level == "intact" and junction.rule_class != RuleClass.NONE:
+            fail("intact join with a rule class")
+        if junction.boundary_level != "intact" and junction.rule_class == RuleClass.NONE:
+            fail("changed join with no rule class")
+    if rebuild(row).replace(" ", "") != row.fused.replace(" ", ""):
+        fail(f"parts rebuild to {rebuild(row)!r}, fused is {row.fused!r}")
+    if row.is_control != all(j.boundary_level == "intact" for j in row.junctions):
+        fail("is_control disagrees with the junctions")
 
 
 def merge_stats(parts: list[Stats]) -> Stats:
@@ -779,6 +844,13 @@ def load_all(raw_dir: Path = RAW_DIR) -> tuple[list[Pair], Stats]:
         if j.rule_class != RuleClass.NONE and not j.rule_ids
     )
     return rows, stats
+
+
+def jsonl_payload(rows: list[Pair]) -> str:
+    """The one JSONL serialisation used by the output file, fixture and tests."""
+    return "".join(
+        json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n" for row in rows
+    )
 
 
 def write_parquet(rows: list[Pair], path: Path) -> None:
@@ -848,6 +920,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.raw is not None:
+        if not args.raw.is_file():
+            parser.error(f"--raw: {args.raw} is not a file")
         sents, stats = parse_conllu(args.raw)
         rows = extract_rows(sents, stats)
     else:
@@ -856,10 +930,7 @@ def main() -> None:
         check_row(row)
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    payload = "".join(
-        json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n" for row in rows
-    )
-    args.out.write_text(payload, encoding="utf-8")
+    args.out.write_text(jsonl_payload(rows), encoding="utf-8")
     print(f"extract: wrote {len(rows)} rows to {args.out}")
 
     if args.out == DEFAULT_OUT:
@@ -871,13 +942,7 @@ def main() -> None:
     if args.fixture_out is not None:
         args.fixture_out.parent.mkdir(parents=True, exist_ok=True)
         head_rows = rows[: args.fixture_rows]
-        args.fixture_out.write_text(
-            "".join(
-                json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n"
-                for row in head_rows
-            ),
-            encoding="utf-8",
-        )
+        args.fixture_out.write_text(jsonl_payload(head_rows), encoding="utf-8")
         print(f"extract: wrote first {len(head_rows)} rows to {args.fixture_out}")
 
     print(
@@ -893,6 +958,7 @@ def main() -> None:
         f" ambiguous={stats.skipped_ambiguous}"
         f" internal_only={stats.skipped_internal_only}"
         f" midword_change={stats.skipped_midword_change}"
+        f" alternate_form={stats.skipped_alternate_form}"
         f" adjacent_fusion={stats.skipped_adjacent_fusion}"
         f" missing_form={stats.skipped_missing_form}"
         f" missing_unsandhied={stats.skipped_missing_unsandhied}"

@@ -16,9 +16,12 @@ from sandhi_probe.data.extract import (
     FIXTURE_PATH,
     RAW_DIR,
     RELATIVE_RAW,
+    TARGET_ROWS,
     Tok,
     classify_rule,
+    clean_fusion_form,
     has_midword_change,
+    jsonl_payload,
     junction_for_pair,
     junction_from_parts,
     load_all,
@@ -41,7 +44,10 @@ def fixture_rows() -> list[Pair]:
 
 
 def test_fixture_exists() -> None:
-    assert FIXTURE_PATH.is_file(), "run the extraction once to (re)generate the fixture"
+    assert FIXTURE_PATH.is_file(), (
+        "regenerate with: python -m sandhi_probe.data.extract "
+        "--fixture-out tests/data/fixtures/kumarasambhava-01-sample.jsonl"
+    )
 
 
 def test_fixture_rows_validate(fixture_rows: list[Pair]) -> None:
@@ -117,7 +123,7 @@ def test_fixture_known_rows(fixture_rows: list[Pair]) -> None:
 
 
 def test_visarga_rules() -> None:
-    """#47's keys, including the ones that only appear outside the fixture sample."""
+    """The schema's keys, including the ones outside the 25-row fixture."""
     assert classify_rule("aH", "", "o", 1) == (RuleClass.VISARGA, [RuleId.VISARGA_O])
     assert classify_rule("aH", "a", "o '", 1) == (
         RuleClass.VISARGA,
@@ -125,24 +131,31 @@ def test_visarga_rules() -> None:
     )
     assert classify_rule("H", "", "", 1) == (RuleClass.VISARGA, [RuleId.VISARGA_DROP])
     assert classify_rule("H", "", "s", 1) == (RuleClass.VISARGA, [RuleId.VISARGA_S])
-    # H -> r has no key in the table yet: classed, but left untagged on purpose
-    assert classify_rule("H", "", "r", 1) == (RuleClass.VISARGA, [])
+    assert classify_rule("H", "", "r", 1) == (RuleClass.VISARGA, [RuleId.VISARGA_R])
+    # DCS sometimes spells the visarga's source as final -s
+    assert classify_rule("as", "", "o", 1) == (RuleClass.VISARGA, [RuleId.VISARGA_O])
+    assert classify_rule("as", "a", "o '", 1) == (
+        RuleClass.VISARGA,
+        [RuleId.VISARGA_O_AVAGRAHA],
+    )
 
 
 def test_anusvara_is_consonant() -> None:
     """m -> M is a consonant change, not a vowel one (review on #54)."""
     assert classify_rule("m", "", "M", 1) == (RuleClass.CONSONANT, [])
-    # a whole-part compound junction: the surface is the whole part, but the
-    # only change is still final m -> M
-    assert classify_rule("", "saKAnAm", "saKAnAM", 8) == (RuleClass.CONSONANT, [])
 
 
-def test_whole_part_consonant_change_is_consonant() -> None:
-    """Whole-part surfaces are judged by their changed letters (review on #54)."""
-    assert classify_rule("", "prayogAt", "prayogAd", 8) == (RuleClass.CONSONANT, [])
-    assert classify_rule("", "diS", "dik", 3) == (RuleClass.CONSONANT, [])
-    # a vowel change elsewhere in the part still makes it a vowel junction
-    assert classify_rule("", "Im", "iM", 2) == (RuleClass.VOWEL, [])
+def test_fusion_far_end_change_is_stripped() -> None:
+    """A compound's outer edges belong to the neighbouring rows, not its joins."""
+    parts = [
+        Tok(no=4, form="girirAja", unsandhied="girirAja", reconstructed=True, occ_id=1),
+        Tok(no=5, form="Sabdam", unsandhied="Sabdam", reconstructed=True, occ_id=2),
+    ]
+    fused = clean_fusion_form(parts, "girirAjaSabdaM")
+    assert fused == "girirAjaSabdam"
+    junctions = junction_from_parts(["girirAja", "Sabdam"], fused)
+    assert junctions is not None
+    assert all(j.boundary_level == "intact" for j in junctions)
 
 
 def test_far_end_change_is_reverted() -> None:
@@ -199,19 +212,14 @@ def test_full_run_matches_fixture(tmp_path: Path) -> None:
 
     def run(out: Path) -> str:
         rows, _ = load_all()
-        out.write_text(
-            "".join(
-                json.dumps(row.model_dump(mode="json"), ensure_ascii=False) + "\n" for row in rows
-            ),
-            encoding="utf-8",
-        )
+        out.write_text(jsonl_payload(rows), encoding="utf-8")
         return out.read_text(encoding="utf-8")
 
     first = run(tmp_path / "first.jsonl")
     second = run(tmp_path / "second.jsonl")
     assert first == second, "extraction is not deterministic"
     first_lines = first.splitlines()
-    assert len(first_lines) == 500
+    assert len(first_lines) == TARGET_ROWS
     fixture_lines = FIXTURE_PATH.read_text(encoding="utf-8").splitlines()
     assert first_lines[: len(fixture_lines)] == fixture_lines
 
