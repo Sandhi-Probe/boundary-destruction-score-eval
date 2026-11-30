@@ -6,7 +6,7 @@ Only this README, `manifest.yaml` and the `.gitkeep` files are committed. `make 
 |---|---|---|
 | `raw/` | Corpora exactly as downloaded (DCS, UoH), one folder per corpus. Never edited by hand. | `manifest.yaml`: every listed file is verified; unlisted files get a warning |
 | `interim/` | Cleaned or re-encoded intermediates. Safe to delete. | nothing; rebuild it |
-| `processed/` | `v0.1.jsonl` and `v0.1.parquet` (500 pairs) for the experiments. | rebuilt deterministically from `raw/` + code; `data/v0.1.sha256` is committed and checked after each rebuild |
+| `processed/` | Versioned datasets the experiments read, e.g. `v0.1.parquet`. `make data` will build them (#23). | rebuilt deterministically from `raw/` + code |
 
 ## Commands
 

@@ -1,8 +1,8 @@
 """Issue #23: extract 500 minimal-pair rows from DCS CoNLL-U files.
 
 Reads the Kumārasaṃbhava chapter-1 and chapter-2 dumps listed in
-``data/manifest.yaml`` and writes Pair rows (docs/data-format.md) as JSONL and
-Parquet into ``data/processed/``. Wired into ``make data``.
+``data/manifest.yaml`` and writes Pair rows (docs/data-format.md) as JSONL into
+``data/interim/``. #57's `make dataset` builds the Parquet file from those rows.
 
 Deterministic: no RNG anywhere. SALT is hashed with the sentence id for the
 train/dev/test split and with the row id to pick the 500th row cutoff, so a
@@ -55,7 +55,7 @@ from typing import Literal
 
 from sandhi_probe.data.schema import Junction, Pair, RuleClass, RuleId
 from sandhi_probe.encoding import to_canonical
-from sandhi_probe.paths import PROCESSED_DIR, RAW_DIR, REPO_ROOT
+from sandhi_probe.paths import INTERIM_DIR, RAW_DIR, REPO_ROOT
 
 SALT = "sandhi-probe/extract/v1"  # change this and every split reshuffles
 SELECT_SALT = f"{SALT}/select/v1"  # change this and the 500-row cutoff reshuffles
@@ -67,9 +67,7 @@ RAW_FILES = (
 RELATIVE_RAW = RAW_FILES[0]  # kept for the fixture test; the full run uses RAW_FILES
 ANCHOR_FILE = RAW_FILES[0].stem  # all 278 hand-checked test-run rows stay in v0.1
 TARGET_ROWS = 500  # issue #23 / #5
-DEFAULT_OUT = PROCESSED_DIR / "v0.1.jsonl"
-PARQUET_OUT = PROCESSED_DIR / "v0.1.parquet"
-CHECKSUM_OUT = PROCESSED_DIR.parent / "v0.1.sha256"  # data/, not ignored like processed/
+DEFAULT_OUT = INTERIM_DIR / "v0.1.jsonl"  # #57's `make dataset` reads rows from data/interim/
 FIXTURE_PATH = REPO_ROOT / "tests" / "data" / "fixtures" / "kumarasambhava-01-sample.jsonl"
 FIXTURE_ROWS = 25
 
@@ -807,7 +805,8 @@ def select_rows(rows: list[Pair], limit: int = TARGET_ROWS) -> list[Pair]:
     """
     if len(rows) <= limit:
         return rows
-    anchored, rest = [], []
+    anchored: list[Pair] = []
+    rest: list[Pair] = []
     for row in rows:
         (anchored if f"/{ANCHOR_FILE}/" in row.source_ref else rest).append(row)
     chosen = sorted(rest, key=selection_key)[: max(0, limit - len(anchored))]
@@ -848,68 +847,11 @@ def jsonl_payload(rows: list[Pair]) -> str:
     )
 
 
-def write_parquet(rows: list[Pair], path: Path) -> None:
-    """Write the same rows as a typed Parquet table (the v0.1 release format)."""
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
-    junction = pa.struct(
-        [
-            pa.field("span", pa.list_(pa.int64())),
-            pa.field("cut", pa.int64()),
-            pa.field("underlying_left", pa.string()),
-            pa.field("underlying_right", pa.string()),
-            pa.field("surface", pa.string()),
-            pa.field("rule_class", pa.string()),
-            pa.field("rule_ids", pa.list_(pa.string())),
-            pa.field("type", pa.string()),
-            pa.field("boundary_level", pa.string()),
-        ]
-    )
-    schema = pa.schema(
-        [
-            pa.field("id", pa.string()),
-            pa.field("fused", pa.string()),
-            pa.field("split_parts", pa.list_(pa.string())),
-            pa.field("alt_splits", pa.list_(pa.list_(pa.string()))),
-            pa.field("junctions", pa.list_(junction)),
-            pa.field("encoding", pa.string()),
-            pa.field("source_corpus", pa.string()),
-            pa.field("source_ref", pa.string()),
-            pa.field("sentence_id", pa.string()),
-            pa.field("split_provenance", pa.string()),
-            pa.field("frequency", pa.int64()),
-            pa.field("frequency_bucket", pa.string()),
-            pa.field("is_control", pa.bool_()),
-            pa.field("split_assignment", pa.string()),
-        ]
-    )
-    path.parent.mkdir(parents=True, exist_ok=True)
-    table = pa.Table.from_pylist([row.model_dump(mode="json") for row in rows], schema=schema)
-    pq.write_table(table, path)
-
-
-def check_checksum(paths: list[Path], checksum_path: Path) -> str:
-    """Write the committed checksum once, then fail if a rebuild changes it."""
-    digest = hashlib.sha256(
-        "".join(hashlib.sha256(p.read_bytes()).hexdigest() for p in paths).encode()
-    ).hexdigest()
-    if checksum_path.is_file():
-        expected = checksum_path.read_text(encoding="utf-8").strip()
-        if expected != digest:
-            raise SystemExit(f"extract: {checksum_path} says {expected}, rebuilt {digest}")
-    else:
-        checksum_path.write_text(digest + "\n", encoding="utf-8")
-    return digest
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("--raw-dir", type=Path, default=RAW_DIR)
     parser.add_argument("--raw", type=Path, default=None, help="one file only, no 500-row cutoff")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
-    parser.add_argument("--parquet-out", type=Path, default=PARQUET_OUT)
-    parser.add_argument("--checksum-out", type=Path, default=CHECKSUM_OUT)
     parser.add_argument("--fixture-out", type=Path, default=None)
     parser.add_argument("--fixture-rows", type=int, default=FIXTURE_ROWS)
     args = parser.parse_args()
@@ -927,12 +869,6 @@ def main() -> None:
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(jsonl_payload(rows), encoding="utf-8")
     print(f"extract: wrote {len(rows)} rows to {args.out}")
-
-    if args.out == DEFAULT_OUT:
-        write_parquet(rows, args.parquet_out)
-        digest = check_checksum([args.out, args.parquet_out], args.checksum_out)
-        print(f"extract: wrote {args.parquet_out}")
-        print(f"extract: checksum {digest} in {args.checksum_out}")
 
     if args.fixture_out is not None:
         args.fixture_out.parent.mkdir(parents=True, exist_ok=True)
