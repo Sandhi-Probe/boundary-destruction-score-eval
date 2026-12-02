@@ -1,7 +1,7 @@
 """Validation suite for the minimal-pair dataset (#24).
 
-Not implemented yet: 15 (frequency_bucket vs frequency) waits for the cutoffs, and
-24 (Devanagari round trip) is a stub until the encoding converters land (#20).
+Not implemented yet: 15 (frequency_bucket vs frequency) waits for the cutoffs.
+Check 24 round-trips through IAST
 """
 
 from collections import Counter, defaultdict
@@ -10,6 +10,7 @@ from itertools import pairwise
 from typing import Literal, NamedTuple
 
 from sandhi_probe.data.schema import RULES, BoundaryLevel, Pair, RuleClass
+from sandhi_probe.encoding.converters import from_canonical, to_canonical
 
 SLP1 = set("aAiIuUfFxXeEoOMH~kKgGNcCjJYwWqQRtTdDnpPbBmyrlvSzshL '")
 Split = Literal["train", "dev", "test"]
@@ -198,9 +199,11 @@ def slp1_only(pair: Pair) -> Iterator[str]:
             yield f"{name} {text!r} has non-SLP1 characters {bad}"
 
 
-def devanagari_round_trip(pair: Pair) -> Iterator[str]:
-    # stub until the converters land (#20): each text field must survive SLP1 -> Devanagari -> SLP1
-    yield from ()
+def iast_round_trip(pair: Pair) -> Iterator[str]:
+    for name, text in text_fields(pair):
+        back = to_canonical(from_canonical(text, "iast"), "iast")
+        if back != text:
+            yield f"{name} {text!r} comes back as {back!r} after SLP1 -> IAST -> SLP1"
 
 
 # Whole-dataset checks
@@ -267,7 +270,7 @@ ROW_CHECKS: list[RowCheck] = [
     (14, "error", frequency_at_least_one),
     (16, "error", ids_match_corpus),
     (23, "error", slp1_only),
-    (24, "error", devanagari_round_trip),
+    (24, "error", iast_round_trip),
 ]
 
 DatasetCheck = tuple[int, Level, Callable[[list[Pair]], Iterator[str]]]
