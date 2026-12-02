@@ -106,6 +106,7 @@ def test_valid_fixture_has_no_errors() -> None:
         (14, {"frequency": 0}),
         (16, {"source_ref": "uoh/text-1/sent-1"}),
         (23, {"fused": "tadapi§"}),
+        (24, {"fused": "tadaipi"}),  # "ai" is read as the vowel E and comes back changed
     ],
 )
 def test_row_check_fires(check: int, changes: dict) -> None:
