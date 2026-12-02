@@ -37,3 +37,8 @@ files:
     url: "https://raw.githubusercontent.com/OliverHellwig/sanskrit/8aeed5a1343d0e48b64eb32af8c00e8c6eb29359/dcs/data/conllu/files/Kum%C4%81rasa%E1%B9%83bhava/Kum%C4%81rasa%E1%B9%83bhava-0000-KumSa%E1%B9%83%2C%201-7305.conllu"
     sha256: 92ce81535948628939d2e21e5d3421af4f3dade7f821d60415c36c01853134df
     retrieved: 2026-10-31
+  # chapter 2 is needed for the 500-pair v0.1 run (#23); chapter 1 comes from #49
+  - path: dcs/conllu/kumarasambhava-02.conllu
+    url: "https://raw.githubusercontent.com/OliverHellwig/sanskrit/8aeed5a1343d0e48b64eb32af8c00e8c6eb29359/dcs/data/conllu/files/Kum%C4%81rasa%E1%B9%83bhava/Kum%C4%81rasa%E1%B9%83bhava-0001-KumSa%E1%B9%83%2C%202-7312.conllu"
+    sha256: 4e290687d084a9fa5d7ee1d0aa83e3c35efc5880774fb868e6f3aa8ca2c60a9a
+    retrieved: 2026-11-28
